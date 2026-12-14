@@ -21,6 +21,11 @@ class ElevateSupervisor:
         
         # Load configs
         self.check_interval = int(self.conf.get("health.check.interval.sec"))
+        # Back-off state per job: failed resubmissions wait check_interval * 2^n (max 1 hour),
+        # so a broken dependency (e.g. Kafka down) cannot trigger endless resubmits that fill the disk.
+        self.max_backoff = 3600
+        self.fail_count = {}
+        self.next_try = {}
         self.flink_url = self.conf.get("flink.url")
         self.job_jars = dict(self.conf.get("health.check.flink.job.jars"))
         
@@ -193,12 +198,18 @@ class ElevateSupervisor:
         """Ping the API to get all currently running Flink jobs."""
         r = self.safe_req("get", self.flink_health_api)
         if not r:
-            self.logger.warning(f"Failed to reach Flink health API at {self.flink_health_api}. Assuming no jobs are running.")
-            return {}
+            self.logger.warning(f"Failed to reach Flink health API at {self.flink_health_api}. Job state unknown; skipping submissions this cycle.")
+            return None
         if r.status_code != 200:
-            self.logger.warning(f"Flink health API returned Status: {r.status_code}, Response: {r.text}")
-            return {}
-        return {j.get("name"): j.get("status") == "RUNNING" for j in r.json().get("jobs", [])}
+            self.logger.warning(f"Flink health API returned Status: {r.status_code}, Response: {r.text}. Job state unknown; skipping submissions this cycle.")
+            return None
+        # Old FAILED/CANCELED runs share the job name; a job counts as running if ANY entry is RUNNING
+        # (a plain dict comprehension let a later FAILED entry hide the running one -> duplicate submits).
+        running = {}
+        for j in r.json().get("jobs", []):
+            name = j.get("name")
+            running[name] = running.get(name, False) or j.get("status") == "RUNNING"
+        return running
 
     def start(self):
         self.logger.info("Starting Elevate entry point supervisor...")
@@ -211,12 +222,23 @@ class ElevateSupervisor:
             # Re-verify and maintain Flink jobs
             running_jobs = self.check_jobs_running()
             self.logger.info(f"Running jobs: {running_jobs}")
-            for name, jar in self.job_jars.items():
+            # Unknown state (health API down, e.g. akka still starting) must not be treated as "nothing running",
+            # otherwise every container restart submits a duplicate copy of every job.
+            for name, jar in (self.job_jars.items() if running_jobs is not None else []):
+                now = time.time()
                 if running_jobs.get(name) is True:
                     self.logger.info(f"Job '{name}' is RUNNING.")
+                    self.fail_count[name] = 0
+                    self.next_try[name] = 0
+                elif now < self.next_try.get(name, 0):
+                    wait = int(self.next_try[name] - now)
+                    self.logger.warning(f"Job '{name}' not running after {self.fail_count[name]} submission(s); backing off, next retry in {wait}s.")
                 else:
-                    self.logger.info(f"Job '{name}' not running. Submitting...")
+                    n = self.fail_count.get(name, 0)
+                    self.logger.info(f"Job '{name}' not running. Submitting (attempt {n + 1})...")
                     self.submit_job(jar)
+                    self.fail_count[name] = n + 1
+                    self.next_try[name] = now + min(self.check_interval * (2 ** n), self.max_backoff)
 
             self.logger.info(f"Sleeping {self.check_interval}s...\n")
             time.sleep(self.check_interval)

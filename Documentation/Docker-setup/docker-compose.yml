@@ -48,6 +48,10 @@ services:
       - |
         FLINK_PROPERTIES=
         jobmanager.rpc.address: jobmanager
+        blob.service.cleanup.interval: 300
+    # Cap Flink's temp/blob storage so failed job resubmissions can never fill the host disk
+    tmpfs:
+      - /tmp:size=4g
     networks:
       - elevate_net
     volumes:
@@ -75,6 +79,10 @@ services:
         FLINK_PROPERTIES=
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 3
+        blob.service.cleanup.interval: 300
+    # Cap Flink's temp/blob storage so failed job resubmissions can never fill the host disk
+    tmpfs:
+      - /tmp:size=4g
     networks:
       - elevate_net
     volumes:
@@ -154,6 +162,8 @@ services:
     volumes:
       - ../../unified-common.conf:/app/unified-common.conf
       - ../../logs:/app/logs
+      # Mount the supervisor so local fixes (job resubmit back-off) apply without rebuilding the image
+      - ./elevate-data-entrypoint.py:/app/Documentation/Docker-setup/elevate-data-entrypoint.py:ro
 
 # Networks
 networks:
